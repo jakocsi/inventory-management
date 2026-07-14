@@ -1,8 +1,9 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
+from datetime import datetime, timedelta
 from pydantic import BaseModel
-from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
+from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders, restocking_orders
 
 app = FastAPI(title="Factory Inventory Management System")
 
@@ -29,6 +30,48 @@ def filter_by_month(items: list, month: Optional[str]) -> list:
         return [item for item in items if month in item.get('order_date', '')]
 
     return items
+
+def build_restock_recommendation(budget: float):
+    """Pick forecasted items to restock within budget.
+
+    Prioritizes items with rising demand first, then the largest gap between
+    forecasted and current demand, filling each up to its full gap quantity
+    (never over-ordering beyond what the forecast calls for) until the budget
+    runs out.
+    """
+    trend_priority = {'increasing': 0, 'stable': 1, 'decreasing': 2}
+    candidates = []
+    for forecast in demand_forecasts:
+        gap = forecast['forecasted_demand'] - forecast['current_demand']
+        if gap > 0:
+            candidates.append({**forecast, 'gap': gap})
+    candidates.sort(key=lambda f: (trend_priority.get(f['trend'], 3), -f['gap']))
+
+    remaining_budget = budget
+    picks = []
+    for forecast in candidates:
+        if remaining_budget < forecast['unit_cost']:
+            continue
+        affordable_qty = int(remaining_budget // forecast['unit_cost'])
+        quantity = min(forecast['gap'], affordable_qty)
+        if quantity <= 0:
+            continue
+        subtotal = round(quantity * forecast['unit_cost'], 2)
+        picks.append({
+            'sku': forecast['item_sku'],
+            'name': forecast['item_name'],
+            'quantity': quantity,
+            'unit_cost': forecast['unit_cost'],
+            'subtotal': subtotal,
+            'trend': forecast['trend'],
+            'lead_time_days': forecast['lead_time_days']
+        })
+        remaining_budget -= subtotal
+
+    total_cost = round(budget - remaining_budget, 2)
+    # Order isn't complete until its slowest item arrives
+    overall_lead_time = max((p['lead_time_days'] for p in picks), default=0)
+    return picks, total_cost, round(remaining_budget, 2), overall_lead_time
 
 def apply_filters(items: list, warehouse: Optional[str] = None, category: Optional[str] = None,
                  status: Optional[str] = None) -> list:
@@ -89,6 +132,8 @@ class DemandForecast(BaseModel):
     forecasted_demand: int
     trend: str
     period: str
+    unit_cost: float
+    lead_time_days: int
 
 class BacklogItem(BaseModel):
     id: str
@@ -119,6 +164,49 @@ class CreatePurchaseOrderRequest(BaseModel):
     unit_cost: float
     expected_delivery_date: str
     notes: Optional[str] = None
+
+class RestockingItem(BaseModel):
+    sku: str
+    name: str
+    quantity: int
+    unit_cost: float
+    subtotal: float
+    trend: str
+    lead_time_days: int
+
+class RestockingRecommendation(BaseModel):
+    items: List[RestockingItem]
+    total_cost: float
+    budget: float
+    remaining_budget: float
+    lead_time_days: int
+
+class RestockingOrder(BaseModel):
+    id: str
+    order_number: str
+    items: List[RestockingItem]
+    total_cost: float
+    budget: float
+    remaining_budget: float
+    status: str
+    order_date: str
+    lead_time_days: int
+    expected_delivery: str
+
+class CreateRestockingOrderRequest(BaseModel):
+    budget: float
+
+class Task(BaseModel):
+    id: int
+    title: str
+    priority: str
+    dueDate: str
+    status: str
+
+class CreateTaskRequest(BaseModel):
+    title: str
+    priority: str
+    dueDate: str
 
 # API endpoints
 @app.get("/")
@@ -178,6 +266,53 @@ def get_backlog():
         item_dict["has_purchase_order"] = has_po
         result.append(item_dict)
     return result
+
+@app.get("/api/restocking/recommendations", response_model=RestockingRecommendation)
+def get_restocking_recommendations(budget: float):
+    """Recommend forecasted items to restock within a given budget"""
+    if budget < 0:
+        raise HTTPException(status_code=400, detail="Budget must be a positive number")
+
+    items, total_cost, remaining_budget, lead_time_days = build_restock_recommendation(budget)
+    return {
+        "items": items,
+        "total_cost": total_cost,
+        "budget": budget,
+        "remaining_budget": remaining_budget,
+        "lead_time_days": lead_time_days
+    }
+
+@app.get("/api/restocking/orders", response_model=List[RestockingOrder])
+def get_restocking_orders():
+    """Get all submitted restocking orders"""
+    return restocking_orders
+
+@app.post("/api/restocking/orders", response_model=RestockingOrder)
+def create_restocking_order(request: CreateRestockingOrderRequest):
+    """Submit a restocking order for the recommended items within budget"""
+    if request.budget <= 0:
+        raise HTTPException(status_code=400, detail="Budget must be greater than zero")
+
+    items, total_cost, remaining_budget, lead_time_days = build_restock_recommendation(request.budget)
+    if not items:
+        raise HTTPException(status_code=400, detail="Budget is too low to restock any forecasted item")
+
+    order_date = datetime.utcnow()
+    expected_delivery = order_date + timedelta(days=lead_time_days)
+    order = {
+        "id": str(len(restocking_orders) + 1),
+        "order_number": f"RSO-{order_date.year}-{len(restocking_orders) + 1:04d}",
+        "items": items,
+        "total_cost": total_cost,
+        "budget": request.budget,
+        "remaining_budget": remaining_budget,
+        "status": "Submitted",
+        "order_date": order_date.isoformat(),
+        "lead_time_days": lead_time_days,
+        "expected_delivery": expected_delivery.isoformat()
+    }
+    restocking_orders.append(order)
+    return order
 
 @app.get("/api/dashboard/summary")
 def get_dashboard_summary(
@@ -303,6 +438,45 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+# In-memory task store; IDs start at 1000 to avoid colliding with client-side mock task IDs (1-4)
+tasks_store: list = []
+_next_task_id = 1000
+
+@app.get("/api/tasks", response_model=List[Task])
+def get_tasks():
+    return tasks_store
+
+@app.post("/api/tasks", response_model=Task, status_code=201)
+def create_task(request: CreateTaskRequest):
+    global _next_task_id
+    task = {
+        "id": _next_task_id,
+        "title": request.title,
+        "priority": request.priority,
+        "dueDate": request.dueDate,
+        "status": "pending"
+    }
+    tasks_store.append(task)
+    _next_task_id += 1
+    return task
+
+@app.delete("/api/tasks/{task_id}")
+def delete_task(task_id: int):
+    global tasks_store
+    task = next((t for t in tasks_store if t["id"] == task_id), None)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    tasks_store = [t for t in tasks_store if t["id"] != task_id]
+    return {"deleted": task_id}
+
+@app.patch("/api/tasks/{task_id}", response_model=Task)
+def toggle_task(task_id: int):
+    task = next((t for t in tasks_store if t["id"] == task_id), None)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    task["status"] = "completed" if task["status"] == "pending" else "pending"
+    return task
 
 if __name__ == "__main__":
     import uvicorn
